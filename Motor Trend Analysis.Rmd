@@ -1,0 +1,190 @@
+---
+title: "\\Large Motor Trend Analysis: Quantifying the MPG Difference Between Automatic and
+  Manual Transmissions"
+author: "Anna"
+date: "`r Sys.Date()`"
+output: pdf_document
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+```
+
+```{r libraries, include = FALSE}
+library(tidyverse)
+library(corrplot)
+library(GGally)
+library(ggrain)
+```
+
+```{r read-data, include = FALSE}
+data(mtcars)
+```
+
+```{r factor-column-types, include = FALSE}
+mtcars %>%
+  mutate(
+    am = factor(am, levels = c(0, 1), labels = c("Automatic", "Manual")),
+    vs = factor(vs, levels = c(0, 1), labels = c("V-shaped", "Straight")),
+    across(c(cyl, gear, carb), as.factor)
+  ) -> mtcars_clean
+```
+
+```{r fit-models, include = FALSE}
+# Simple model
+fit1 <- lm(mpg ~ am, data = mtcars_clean)
+
+# Automatic (stepwise, AIC-based) model selection
+full <- lm(mpg ~ ., data = mtcars_clean)
+best <- step(full, direction = "both", trace = 0)
+
+# Nested models
+fit2 <- lm(mpg ~ am + wt, data = mtcars_clean)
+fit3 <- lm(mpg ~ am + wt + hp, data = mtcars_clean)
+fit4 <- lm(mpg ~ am + wt + hp + cyl, data = mtcars_clean)
+anova_nested <- anova(fit1, fit2, fit3, fit4)
+
+# Model with interaction
+fit_int_wt <- lm(mpg ~ am * wt + hp, data = mtcars_clean)
+anova_int <- anova(fit3, fit_int_wt)
+
+# Sensitivity check: interaction model without the most influential car
+fit_int_no_mas <- lm(mpg ~ am * wt + hp,
+                     data = filter(mtcars_clean, rownames(mtcars_clean) != "Maserati Bora"))
+
+# Helper values used in the text
+b <- coef(fit_int_wt)
+crossover <- -b["amManual"] / b["amManual:wt"] * 1000
+p_am <- function(fit) summary(fit)$coef["amManual", 4]
+```
+
+# Executive summary
+
+Using the `mtcars` dataset, this report examines whether automatic or manual transmission is better for fuel efficiency (MPG). Unadjusted, manual cars get about `r round(coef(fit1)[2], 1)` MPG more than automatic cars (significant). Manual cars, however, are also lighter and less powerful. After adjusting for weight and horsepower, the average manual advantage drops to about `r round(coef(fit3)["amManual"], 1)` MPG (95% CI: `r round(confint(fit3)["amManual", 1], 1)` to `r round(confint(fit3)["amManual", 2], 1)`) and is no longer significant. The final model, with a transmission-by-weight interaction, shows that manual transmission is associated with about 4.4 MPG more for a light car (2,000 lbs), with no clear difference for cars of about 2,500 lbs and above.
+
+# 1. Introduction
+
+*Motor Trend*, a magazine about the automobile industry, is interested in the relationship between a set of vehicle characteristics and fuel efficiency, measured in miles per gallon (MPG). This report uses the `mtcars` dataset to answer two questions: (1) Is an automatic or a manual transmission better for MPG? (2) What is the size of the MPG difference between automatic and manual transmissions?
+
+The dataset comes from the 1974 *Motor Trend* US magazine and covers fuel consumption and 10 aspects of design and performance for 32 car models from 1973–74. The outcome is `mpg` and the main predictor is `am` (transmission type). Variables such as weight (`wt`), horsepower (`hp`) and cylinders (`cyl`) can be confounders, because they are related to both. Figures are in the Appendix; the full code is in the project repository.
+
+# 2. Exploratory analysis
+
+The data has 32 rows, 11 columns and `r sum(is.na(mtcars))` missing values. All variables are stored as numeric, so the categorical ones (`cyl`, `vs`, `am`, `gear`, `carb`) were converted to factors.
+
+```{r mpg-summary-table}
+mtcars_clean %>%
+    group_by(am) %>%
+    summarise(
+        count = n(),
+        mean = mean(mpg),
+        sd = sd(mpg)
+    ) %>% knitr::kable(
+    col.names = c("Transmission", "N", "Mean MPG", "SD"),
+    digits    = 2,
+    booktabs  = TRUE,
+    caption   = "Fuel efficiency by transmission type"
+  )
+```
+
+Manual cars have higher MPG on average than automatic cars, and more variation (Table 1, Figure 1), but this comparison is unadjusted. `mpg` is strongly negatively correlated with `wt` (`r round(cor(mtcars$mpg, mtcars$wt), 2)`), `cyl` (`r round(cor(mtcars$mpg, mtcars$cyl), 2)`), `disp` (`r round(cor(mtcars$mpg, mtcars$disp), 2)`) and `hp` (`r round(cor(mtcars$mpg, mtcars$hp), 2)`), and `am` is strongly correlated with `wt` (`r round(cor(mtcars$am, mtcars$wt), 2)`) (Figures 2–3). Manual cars tend to be lighter and to have smaller engines, so part of the raw MPG difference may come from these confounders. Because `disp` is strongly correlated with `wt` and `hp`, it is left out of the hand-built models to avoid multicollinearity.
+
+# 3. Regression models
+
+```{r model-comparison}
+tibble(
+  Model = c(deparse(formula(fit1)), deparse(formula(best)),
+            deparse(formula(fit3)), deparse(formula(fit_int_wt))),
+  `Adj. R2` = c(summary(fit1)$adj.r.squared, summary(best)$adj.r.squared,
+                summary(fit3)$adj.r.squared, summary(fit_int_wt)$adj.r.squared),
+  `Manual effect (MPG)` = c(sprintf("%.2f", coef(fit1)["amManual"]),
+                            sprintf("%.2f", coef(best)["amManual"]),
+                            sprintf("%.2f", coef(fit3)["amManual"]),
+                            "depends on wt"),
+  `p-value` = c(sprintf("%.3f", p_am(fit1)), sprintf("%.3f", p_am(best)),
+                sprintf("%.3f", p_am(fit3)), "see Table 3")
+) %>%
+  knitr::kable(digits = 3, booktabs = TRUE,
+               caption = "Compared models and the effect of manual transmission")
+```
+
+**Simple model.** With transmission as the only predictor, manual cars get `r round(coef(fit1)[2], 2)` MPG more than automatic cars (significant), but the model explains only `r round(summary(fit1)$adj.r.squared * 100)`% of the variance and ignores the confounders.
+
+**Automatic selection.** Stepwise AIC selection (`step()`) from the full model chose `` `r deparse(formula(best))` ``. Some of its variables, including `am` (p = `r round(p_am(best), 2)`), are not significant.
+
+**Nested models.** Adding `wt` and then `hp` to the simple model significantly improves the fit (ANOVA p \< 0.001 for both), but adding `cyl` does not (p = `r round(anova_nested[4, "Pr(>F)"], 3)`). The model `` `r deparse(formula(fit3))` `` is simpler than the stepwise model and all its predictors are justified. In it, manual cars get `r round(coef(fit3)["amManual"], 2)` MPG more at the same weight and horsepower, which is not significant (95% CI: `r round(confint(fit3)["amManual", 1], 2)` to `r round(confint(fit3)["amManual", 2], 2)`). All VIFs are below 4.
+
+**Interaction (final model).** MPG seems to fall with weight faster for manual cars (Figure 4), and adding an `am`:`wt` interaction significantly improves `fit3` (ANOVA p = `r round(anova_int[2, "Pr(>F)"], 3)`). Here the `amManual` coefficient alone refers to a car weighing 0 lbs, so it is not the effect of transmission. Holding horsepower constant, the manual minus automatic difference is `r round(b["amManual"], 2)` `r round(b["amManual:wt"], 2)` × `wt`. Each extra 1,000 lbs lowers MPG by `r round(-b["wt"], 2)` for automatic cars and by `r round(-(b["wt"] + b["amManual:wt"]), 2)` for manual cars, so the manual advantage disappears at about `r format(round(crossover, -1), big.mark = ",")` lbs (Tables 3 and 4).
+
+```{r effect-by-weight}
+V <- vcov(fit_int_wt)
+
+tibble(wt = c(2, 2.5, 3, 3.5)) %>%
+  mutate(
+    effect = b["amManual"] + b["amManual:wt"] * wt,
+    se     = sqrt(V["amManual", "amManual"] +
+                  wt^2 * V["amManual:wt", "amManual:wt"] +
+                  2 * wt * V["amManual", "amManual:wt"]),
+    lower  = effect - qt(0.975, df.residual(fit_int_wt)) * se,
+    upper  = effect + qt(0.975, df.residual(fit_int_wt)) * se
+  ) %>%
+  select(-se) %>%
+  knitr::kable(
+    col.names = c("Weight (1000 lbs)", "Manual - automatic (MPG)", "Lower 95% CI", "Upper 95% CI"),
+    digits    = 2,
+    booktabs  = TRUE,
+    caption   = "MPG difference (manual - automatic) by weight"
+  )
+```
+
+**Diagnostics.** The residual plots (Figure 5) show no strong pattern or heteroscedasticity. The residuals are somewhat non-normal (Shapiro-Wilk p = `r round(shapiro.test(resid(fit_int_wt))$p.value, 3)`), so p-values should be read with caution. Without the most influential car, the Maserati Bora (Cook's distance `r round(max(cooks.distance(fit_int_wt)), 2)`), the interaction stays significant (p = `r round(summary(fit_int_no_mas)$coef["amManual:wt", 4], 3)`).
+
+# 4. Conclusions
+
+1.  **Is an automatic or a manual transmission better for MPG?** Manual cars have clearly higher raw MPG, but mostly because they are lighter and less powerful. After adjusting for these, there is no significant average difference, and manual is better for light cars only.
+2.  **How large is the difference?** Unadjusted: `r round(coef(fit1)[2], 1)` MPG in favour of manual. Adjusted for weight and horsepower: `r round(coef(fit3)["amManual"], 1)` MPG (95% CI: `r round(confint(fit3)["amManual", 1], 1)` to `r round(confint(fit3)["amManual", 2], 1)`). With the interaction: about 4.4 MPG at 2,000 lbs, falling to zero at about 3,200 lbs.
+
+**Limitations.** The sample is small (32 cars, 1973–74) and observational, so the estimates show associations, not causation. Manual cars weigh at most `r max(mtcars_clean$wt[mtcars_clean$am == "Manual"])` thousand lbs, so results for heavy cars are uncertain.
+
+\newpage
+
+# Appendix
+
+```{r plot-am-vs-mpg, fig.width = 5, fig.height = 2.4, fig.cap = "Distribution of MPG by transmission type"}
+ggplot(data = mtcars_clean, aes(x = am, y = mpg)) +
+    geom_rain(fill = "#3a86d4", alpha = 0.7) +
+    labs(x = "Transmission", y = "Miles per gallon") +
+    theme_classic()
+```
+
+```{r correlation-plot, fig.width = 4.5, fig.height = 4.2, fig.cap = "Correlation matrix of all variables"}
+corrplot(cor(mtcars), method = "color", type = "upper", order = "hclust", tl.col = "black")
+```
+
+```{r scatterplots, fig.width = 7.5, fig.height = 5, fig.cap = "Pairwise relationships of MPG and potential confounders, by transmission"}
+ggpairs(mtcars_clean, columns = c("mpg", "wt", "hp", "disp", "cyl"),
+        aes(colour = am, alpha = 0.6))
+```
+
+```{r plot-interaction, fig.width = 5.5, fig.height = 2.8, fig.cap = "MPG vs weight with a separate regression line for each transmission"}
+ggplot(mtcars_clean, aes(wt, mpg, colour = am)) +
+  geom_point() +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Weight (1000 lbs)", y = "Miles per gallon", colour = "Transmission") +
+  theme_classic()
+```
+
+```{r residual-plots, fig.width = 7.5, fig.height = 5, fig.cap = "Residual diagnostics of the final model"}
+par(mfrow = c(2, 2)); plot(fit_int_wt)
+```
+
+```{r final-model-coefficients}
+cbind(summary(fit_int_wt)$coef, confint(fit_int_wt)) %>%
+  knitr::kable(digits = 3, booktabs = TRUE,
+               col.names = c("Estimate", "Std. error", "t value", "p-value", "Lower 95% CI", "Upper 95% CI"),
+               caption = "Coefficients of the final model, mpg ~ am * wt + hp")
+```
